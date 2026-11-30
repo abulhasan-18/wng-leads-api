@@ -14,7 +14,9 @@ type TabId = "directory" | "create" | "reference";
 
 interface ApiResponsePreview {
   status: number;
+  method: "GET" | "POST" | "PATCH";
   endpoint: string;
+  requestBody?: unknown;
   body: unknown;
 }
 
@@ -57,6 +59,8 @@ const PRESETS = [
   },
 ];
 
+const FUNNEL_STAGES: readonly LeadStatus[] = ["new", "contacted", "qualified"];
+
 function formatDate(iso: string) {
   try {
     return new Intl.DateTimeFormat("en-CA", {
@@ -79,9 +83,25 @@ function formatCad(amount: number | null) {
   }).format(amount);
 }
 
+function buildCurlCommand(
+  baseUrl: string,
+  preview: ApiResponsePreview,
+  apiKey: string
+): string {
+  const key = apiKey.trim() || "YOUR_API_KEY";
+  const url = `${baseUrl}${preview.endpoint}`;
+  if (preview.method === "GET") {
+    return `curl "${url}" \\\n  -H "x-api-key: ${key}"`;
+  }
+  const jsonBody = JSON.stringify(preview.requestBody ?? {});
+  return `curl -X ${preview.method} "${url}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-api-key: ${key}" \\\n  -d '${jsonBody}'`;
+}
+
 export default function LeadsConsole() {
   const [health, setHealth] = useState<"checking" | "ok" | "error">("checking");
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [baseUrl, setBaseUrl] = useState("https://wng-leads-api.vercel.app");
+  const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
 
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
@@ -89,6 +109,7 @@ export default function LeadsConsole() {
 
   // Directory state
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [hasFetchedOnce, setHasFetchedOnce] = useState(false);
   const [totalLeads, setTotalLeads] = useState<number | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -102,6 +123,10 @@ export default function LeadsConsole() {
   const [patchStatus, setPatchStatus] = useState<LeadStatus>("contacted");
   const [patchNote, setPatchNote] = useState("");
   const [patching, setPatching] = useState(false);
+  const [patchFeedback, setPatchFeedback] = useState<{
+    kind: "ok" | "err";
+    text: string;
+  } | null>(null);
 
   // Create form state
   const [form, setForm] = useState(PRESETS[0].data);
@@ -111,8 +136,10 @@ export default function LeadsConsole() {
   const [lastResponse, setLastResponse] = useState<ApiResponsePreview | null>(
     null
   );
+  const [inspectorExpanded, setInspectorExpanded] = useState(true);
 
   useEffect(() => {
+    setBaseUrl(window.location.origin);
     const start = performance.now();
     fetch("/api/health")
       .then((r) => {
@@ -122,8 +149,19 @@ export default function LeadsConsole() {
       .catch(() => setHealth("error"));
   }, []);
 
+  function copyWithFeedback(id: string, text: string) {
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopiedTarget(id);
+      setTimeout(() => setCopiedTarget((curr) => (curr === id ? null : curr)), 1800);
+    });
+  }
+
   const fetchLeads = useCallback(
-    async (cursor?: string | null, append = false) => {
+    async (
+      cursor?: string | null,
+      append = false,
+      overrideStatus?: string
+    ) => {
       if (!apiKey.trim()) {
         setListError("Enter your x-api-key above to query live leads.");
         return;
@@ -131,9 +169,12 @@ export default function LeadsConsole() {
       setLoadingList(true);
       setListError(null);
 
+      const effectiveStatus =
+        overrideStatus !== undefined ? overrideStatus : filterStatus;
+
       try {
         const params = new URLSearchParams({ limit: "10" });
-        if (filterStatus) params.set("status", filterStatus);
+        if (effectiveStatus) params.set("status", effectiveStatus);
         if (filterSource) params.set("source", filterSource);
         if (cursor) params.set("cursor", cursor);
 
@@ -142,7 +183,12 @@ export default function LeadsConsole() {
           headers: { "x-api-key": apiKey.trim() },
         });
         const json = await res.json();
-        setLastResponse({ status: res.status, endpoint: `GET ${endpoint}`, body: json });
+        setLastResponse({
+          status: res.status,
+          method: "GET",
+          endpoint,
+          body: json,
+        });
 
         if (!res.ok) {
           setListError(json?.error?.message ?? "Failed to fetch leads.");
@@ -151,14 +197,17 @@ export default function LeadsConsole() {
         }
 
         const incoming: Lead[] = json.data ?? [];
+        setHasFetchedOnce(true);
         setLeads((prev) => (append ? [...prev, ...incoming] : incoming));
         setTotalLeads(json.pagination?.total ?? incoming.length);
         setNextCursor(json.pagination?.next_cursor ?? null);
         setHasMore(Boolean(json.pagination?.has_more));
 
-        if (!append && incoming.length > 0) {
+        if (!append) {
           setSelectedLead((curr) =>
-            curr ? incoming.find((l) => l.id === curr.id) ?? incoming[0] : incoming[0]
+            curr
+              ? incoming.find((l) => l.id === curr.id) ?? incoming[0] ?? null
+              : incoming[0] ?? null
           );
         }
       } catch {
@@ -174,8 +223,16 @@ export default function LeadsConsole() {
     if (selectedLead) {
       const nextValid = VALID_STATUS_TRANSITIONS[selectedLead.status][0];
       setPatchStatus(nextValid ?? selectedLead.status);
+      setPatchFeedback(null);
     }
-  }, [selectedLead]);
+  }, [selectedLead?.id, selectedLead?.status]);
+
+  function handlePipelinePillClick(nextStatus: string) {
+    setFilterStatus(nextStatus);
+    if (apiKey.trim()) {
+      fetchLeads(null, false, nextStatus);
+    }
+  }
 
   async function handleCreateLead(e: React.FormEvent) {
     e.preventDefault();
@@ -200,11 +257,20 @@ export default function LeadsConsole() {
         body: JSON.stringify(payload),
       });
       const json = await res.json();
-      setLastResponse({ status: res.status, endpoint: "POST /api/leads", body: json });
+      setLastResponse({
+        status: res.status,
+        method: "POST",
+        endpoint: "/api/leads",
+        requestBody: payload,
+        body: json,
+      });
+      setInspectorExpanded(true);
 
       if (res.ok && json.data) {
         setSelectedLead(json.data);
         setLeads((prev) => [json.data, ...prev]);
+        setTotalLeads((t) => (t !== null ? t + 1 : 1));
+        setHasFetchedOnce(true);
       }
     } finally {
       setCreating(false);
@@ -215,6 +281,7 @@ export default function LeadsConsole() {
     e.preventDefault();
     if (!selectedLead) return;
     setPatching(true);
+    setPatchFeedback(null);
     try {
       const payload: Record<string, string> = {};
       if (patchStatus !== selectedLead.status) payload.status = patchStatus;
@@ -230,7 +297,13 @@ export default function LeadsConsole() {
         body: JSON.stringify(payload),
       });
       const json = await res.json();
-      setLastResponse({ status: res.status, endpoint: `PATCH ${endpoint}`, body: json });
+      setLastResponse({
+        status: res.status,
+        method: "PATCH",
+        endpoint,
+        requestBody: payload,
+        body: json,
+      });
 
       if (res.ok && json.data) {
         setSelectedLead(json.data);
@@ -238,10 +311,51 @@ export default function LeadsConsole() {
           prev.map((item) => (item.id === json.data.id ? json.data : item))
         );
         setPatchNote("");
+        setPatchFeedback({
+          kind: "ok",
+          text: `Saved (${json.data.status}${payload.note ? " + note appended" : ""}).`,
+        });
+      } else {
+        setPatchFeedback({
+          kind: "err",
+          text: `${res.status} ${json?.error?.code ?? "ERROR"}: ${json?.error?.message ?? "Update failed."}`,
+        });
       }
     } finally {
       setPatching(false);
     }
+  }
+
+  function renderFunnelStepper(current: LeadStatus) {
+    const stageIdx = FUNNEL_STAGES.indexOf(current);
+    const isClosed = current === "closed_won" || current === "closed_lost";
+    return (
+      <div className="stepper" aria-label="Lead progression funnel">
+        {FUNNEL_STAGES.map((stage, i) => {
+          const isCurrent = current === stage;
+          const isDone = isClosed || (stageIdx !== -1 && i < stageIdx);
+          return (
+            <div
+              key={stage}
+              className={`step-node ${isCurrent ? "current" : isDone ? "done" : ""}`}
+            >
+              {stage}
+            </div>
+          );
+        })}
+        <div
+          className={`step-node ${
+            current === "closed_won"
+              ? "done"
+              : current === "closed_lost"
+                ? "lost"
+                : ""
+          }`}
+        >
+          {current === "closed_lost" ? "closed_lost" : "closed_won"}
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -250,17 +364,28 @@ export default function LeadsConsole() {
       <header className="hero">
         <div className="hero-top">
           <span className="brand-pill">White &amp; Gold • GTA Leads API</span>
-          <span className="health-pill" aria-live="polite">
-            <span
-              className={`dot ${
-                health === "ok" ? "ok" : health === "error" ? "err" : ""
-              }`}
-            />
-            {health === "checking" && "Checking service..."}
-            {health === "ok" &&
-              `API Operational${latencyMs !== null ? ` • ${latencyMs}ms` : ""}`}
-            {health === "error" && "Health check failed"}
-          </span>
+          <div className="hero-actions">
+            <button
+              type="button"
+              className="copy-url-btn"
+              onClick={() => copyWithFeedback("base-url", baseUrl)}
+            >
+              {copiedTarget === "base-url"
+                ? "Copied Base URL!"
+                : "Copy Base URL"}
+            </button>
+            <span className="health-pill" aria-live="polite">
+              <span
+                className={`dot ${
+                  health === "ok" ? "ok" : health === "error" ? "err" : ""
+                }`}
+              />
+              {health === "checking" && "Checking service..."}
+              {health === "ok" &&
+                `API Operational${latencyMs !== null ? ` • ${latencyMs}ms` : ""}`}
+              {health === "error" && "Health check failed"}
+            </span>
+          </div>
         </div>
 
         <h1>GTA Real Estate Leads API</h1>
@@ -293,9 +418,14 @@ export default function LeadsConsole() {
       {/* API Key Auth Bar */}
       <section className="card auth-bar section-gap" aria-label="API Key Authentication">
         <div className="auth-bar-left">
-          <span className="auth-title">
-            Authentication (<code className="mono">x-api-key</code>)
-          </span>
+          <div className="auth-title-row">
+            <span className="auth-title">
+              Authentication (<code className="mono">x-api-key</code>)
+            </span>
+            {apiKey.trim().length > 0 && (
+              <span className="key-ready-pill">Key Ready</span>
+            )}
+          </div>
           <span className="auth-sub">
             Keys stay strictly in browser memory and are never stored in source code.
           </span>
@@ -330,7 +460,7 @@ export default function LeadsConsole() {
       </section>
 
       {/* Navigation Tabs */}
-      <div className="section-gap" style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12, alignItems: "center" }}>
+      <div className="section-gap tabs-row">
         <div className="tabs" role="tablist">
           <button
             type="button"
@@ -372,21 +502,28 @@ export default function LeadsConsole() {
       {activeTab === "directory" && (
         <div className="workspace-grid section-gap">
           <section className="card">
+            <div className="filter-pills" role="group" aria-label="Quick status filters">
+              <button
+                type="button"
+                className={`filter-pill ${filterStatus === "" ? "active" : ""}`}
+                onClick={() => handlePipelinePillClick("")}
+              >
+                All
+              </button>
+              {LEAD_STATUSES.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={`filter-pill ${filterStatus === s ? "active" : ""}`}
+                  onClick={() => handlePipelinePillClick(s)}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+
             <div className="toolbar">
               <div className="toolbar-filters">
-                <select
-                  className="select"
-                  value={filterStatus}
-                  onChange={(e) => setFilterStatus(e.target.value)}
-                  aria-label="Filter by status"
-                >
-                  <option value="">All statuses</option>
-                  {LEAD_STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
                 <select
                   className="select"
                   value={filterSource}
@@ -415,9 +552,26 @@ export default function LeadsConsole() {
 
             {!listError && leads.length === 0 && (
               <div className="empty-state">
-                Enter your <code className="mono">x-api-key</code> and click{" "}
-                <strong>Fetch Leads</strong>, or switch to{" "}
-                <strong>Create Lead Playground</strong> to add a lead.
+                {!hasFetchedOnce ? (
+                  <span>
+                    Enter your <code className="mono">x-api-key</code> and click{" "}
+                    <strong>Fetch Leads</strong> to browse live leads.
+                  </span>
+                ) : (
+                  <>
+                    <span>No leads match the current filters yet.</span>
+                    <button
+                      type="button"
+                      className="btn btn-gold btn-sm"
+                      onClick={() => {
+                        setForm(PRESETS[0].data);
+                        setActiveTab("create");
+                      }}
+                    >
+                      + Create a Lead
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
@@ -439,8 +593,10 @@ export default function LeadsConsole() {
                   </div>
                   <div className="lead-meta">
                     <span className="mono">{lead.phone}</span>
-                    <span>{lead.source}</span>
-                    <span>{formatCad(lead.budget)}</span>
+                    <span className={`source-tag source-${lead.source}`}>
+                      {lead.source}
+                    </span>
+                    <span className="budget-text">{formatCad(lead.budget)}</span>
                     <span>{lead.notes.length} note(s)</span>
                   </div>
                 </button>
@@ -465,9 +621,11 @@ export default function LeadsConsole() {
           <section className="card">
             {!selectedLead ? (
               <div className="empty-state">
-                Select a lead from the directory to inspect details, view note
-                history, or update status via{" "}
-                <code className="mono">PATCH /api/leads/:id</code>.
+                <span>
+                  Select a lead from the directory to inspect details, view note
+                  history, or update status via{" "}
+                  <code className="mono">PATCH /api/leads/:id</code>.
+                </span>
               </div>
             ) : (
               <div>
@@ -477,7 +635,7 @@ export default function LeadsConsole() {
                     justifyContent: "space-between",
                     alignItems: "flex-start",
                     gap: 12,
-                    marginBottom: 12,
+                    marginBottom: 8,
                   }}
                 >
                   <div>
@@ -493,11 +651,17 @@ export default function LeadsConsole() {
                   </span>
                 </div>
 
+                {renderFunnelStepper(selectedLead.status)}
+
                 <div className="lead-meta" style={{ marginBottom: 14 }}>
                   <span className="mono">{selectedLead.phone}</span>
                   <span>{selectedLead.email ?? "No email"}</span>
-                  <span>Source: {selectedLead.source}</span>
-                  <span>{formatCad(selectedLead.budget)}</span>
+                  <span className={`source-tag source-${selectedLead.source}`}>
+                    {selectedLead.source}
+                  </span>
+                  <span className="budget-text">
+                    {formatCad(selectedLead.budget)}
+                  </span>
                 </div>
 
                 {selectedLead.looking_for && (
@@ -506,7 +670,11 @@ export default function LeadsConsole() {
                   </p>
                 )}
 
-                <form onSubmit={handlePatchLead} className="form-grid" style={{ marginBottom: 16 }}>
+                <form
+                  onSubmit={handlePatchLead}
+                  className="form-grid"
+                  style={{ marginBottom: 16 }}
+                >
                   <div>
                     <label className="label" htmlFor="patch-status">
                       Update Status
@@ -562,6 +730,11 @@ export default function LeadsConsole() {
                     >
                       {patching ? "Updating..." : "Send PATCH /api/leads/:id"}
                     </button>
+                    {patchFeedback && (
+                      <div className={`inline-feedback ${patchFeedback.kind}`}>
+                        {patchFeedback.text}
+                      </div>
+                    )}
                   </div>
                 </form>
 
@@ -596,7 +769,8 @@ export default function LeadsConsole() {
               Create Lead (<code className="mono">POST /api/leads</code>)
             </h2>
             <p className="auth-sub" style={{ margin: "0 0 12px" }}>
-              Test messy Canadian phone formatting, deduplication (409), and validation errors (400).
+              Test messy Canadian phone formatting, deduplication (409), and
+              validation errors (400).
             </p>
 
             <div className="presets">
@@ -722,13 +896,45 @@ export default function LeadsConsole() {
           </section>
 
           <section className="card">
-            <h2 style={{ margin: "0 0 8px", fontSize: "1.1rem" }}>
-              Live Response Inspector
-            </h2>
+            <div className="inspector-head">
+              <h2 style={{ margin: 0, fontSize: "1.1rem" }}>
+                Live Response Inspector
+              </h2>
+              {lastResponse && (
+                <div className="inspector-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() =>
+                      copyWithFeedback(
+                        "curl",
+                        buildCurlCommand(baseUrl, lastResponse, apiKey)
+                      )
+                    }
+                  >
+                    {copiedTarget === "curl" ? "Copied cURL!" : "Copy cURL"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() =>
+                      copyWithFeedback(
+                        "json",
+                        JSON.stringify(lastResponse.body, null, 2)
+                      )
+                    }
+                  >
+                    {copiedTarget === "json" ? "Copied JSON!" : "Copy JSON"}
+                  </button>
+                </div>
+              )}
+            </div>
             {!lastResponse ? (
               <div className="empty-state">
-                Submit a request on the left to inspect the exact HTTP status
-                code and JSON payload returned by the API.
+                <span>
+                  Submit a request on the left to inspect the exact HTTP status
+                  code and JSON payload returned by the API.
+                </span>
               </div>
             ) : (
               <div>
@@ -742,7 +948,7 @@ export default function LeadsConsole() {
                   }}
                 >
                   <code className="mono" style={{ fontSize: "0.82rem" }}>
-                    {lastResponse.endpoint}
+                    {lastResponse.method} {lastResponse.endpoint}
                   </code>
                   <span
                     className={`http-badge ${
@@ -824,22 +1030,14 @@ export default function LeadsConsole() {
         </section>
       )}
 
-      {/* Last Response Panel also visible below Directory when populated */}
+      {/* Collapsible Latest API Response Panel below Directory */}
       {activeTab === "directory" && lastResponse && (
         <section className="card section-gap">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              marginBottom: 10,
-            }}
-          >
-            <strong>Latest API Response</strong>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className="inspector-head">
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <strong>Latest API Response</strong>
               <code className="mono" style={{ fontSize: "0.82rem" }}>
-                {lastResponse.endpoint}
+                {lastResponse.method} {lastResponse.endpoint}
               </code>
               <span
                 className={`http-badge ${
@@ -849,10 +1047,45 @@ export default function LeadsConsole() {
                 HTTP {lastResponse.status}
               </span>
             </div>
+            <div className="inspector-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() =>
+                  copyWithFeedback(
+                    "curl",
+                    buildCurlCommand(baseUrl, lastResponse, apiKey)
+                  )
+                }
+              >
+                {copiedTarget === "curl" ? "Copied cURL!" : "Copy cURL"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() =>
+                  copyWithFeedback(
+                    "json",
+                    JSON.stringify(lastResponse.body, null, 2)
+                  )
+                }
+              >
+                {copiedTarget === "json" ? "Copied JSON!" : "Copy JSON"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setInspectorExpanded((v) => !v)}
+              >
+                {inspectorExpanded ? "Collapse" : "Expand"}
+              </button>
+            </div>
           </div>
-          <pre className="code-panel">
-            {JSON.stringify(lastResponse.body, null, 2)}
-          </pre>
+          {inspectorExpanded && (
+            <pre className="code-panel">
+              {JSON.stringify(lastResponse.body, null, 2)}
+            </pre>
+          )}
         </section>
       )}
     </div>
