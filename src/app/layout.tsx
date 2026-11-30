@@ -1,8 +1,15 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "GTA Real Estate Leads API",
-  description: "REST API for ingesting, filtering, and managing real estate leads.",
+  title: "GTA Real Estate Leads API — Console & Docs",
+  description:
+    "REST API and interactive developer console for ingesting, deduplicating, and managing GTA real estate leads.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
 };
 
 export default function RootLayout({
@@ -12,18 +19,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body
-        style={{
-          fontFamily: "system-ui, -apple-system, sans-serif",
-          maxWidth: 720,
-          margin: "3rem auto",
-          padding: "0 1.25rem",
-          lineHeight: 1.6,
-          color: "#111827",
-        }}
-      >
-        {children}
-      </body>
+      <body>{children}</body>
     </html>
   );
 }
